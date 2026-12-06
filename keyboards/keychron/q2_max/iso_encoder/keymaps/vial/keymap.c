@@ -36,7 +36,7 @@ enum layers {
 enum custom_keycodes {
     RCTRL_LOOP = NEW_SAFE_RANGE,
     REPEAT_LOOP,
-    DREC,        // FN2+Tab: record/stop toggle (single tap = no delay, double tap = real delays)
+    DREC,        // FN2+Tab: macro manage mode on/off, stops a recording
     MSLOT_1,     // FN2+Q : macro slot 1
     MSLOT_2,     // FN2+W : macro slot 2
     MSLOT_3,     // FN2+E : macro slot 3
@@ -129,36 +129,45 @@ static uint8_t  hold_mods        = 0;
 // Custom multi-slot live macro recorder with two banks of MACRO_SLOT_COUNT slots:
 // RAM slots (FN2+Q..P, lost on power-off) and persistent EEPROM slots (FN2+A..Ö).
 // The EEPROM bank is loaded into a RAM working copy at startup; every change to it
-// (recording, copying, settings) stays in RAM until FN2+Shift in configure mode writes
+// (recording, copying, settings) stays in RAM until FN2+Shift in manage mode writes
 // it to flash, so experimenting costs no flash wear. A reboot drops unsaved changes.
 //
-// FN2+Tab   : idle -> arm recording (single tap = no delay, double tap = real delays)
-//             triple tap -> configure mode; recording -> stop and save, then configure
-//             mode with that slot selected (no keys = erase, back to idle)
+// FN2+Tab   : idle -> macro manage mode (configure mode); there -> back to idle;
+//             recording -> stop and save, back to manage mode with that slot selected
 //             also the escape hatch out of any state
-// FN2+Q..P  : armed -> record into that RAM slot | idle -> play it
+// FN2+Q..P  : idle -> play that RAM slot
 // FN2+A..Ö  : same for the EEPROM slots (unsaved until FN2+Shift)
 // any slot  : recording -> play it live (once) AND record a call to it (compose macros)
-//             configure mode -> press selects a slot, pressing it again unselects it;
+//             manage mode -> press selects a slot, pressing it again unselects it;
 //             another slot copies it (with its settings) there and selects the copy.
-//             Copying an empty slot clears the destination.
+//             Copying an empty slot copies its (RAM only) settings.
 //             playing -> interrupt
-// FN2+Shift : configure mode -> save the EEPROM bank to flash. Slot LEDs (armed and
-//             configure mode): blue = empty, yellow = unsaved (RAM slots, changed EEPROM
-//             slots, also an EEPROM slot emptied since the save), green = saved in flash
+// FN2+Shift : manage mode -> save the EEPROM bank to flash. Slot LEDs (manage mode):
+//             blue = empty, yellow = unsaved (RAM slots, changed EEPROM slots, also an
+//             EEPROM slot emptied since the save, and empty slots with settings),
+//             green = saved in flash
 // FN2+Enter : loop the last played slot, else "repeat last key". Ignored while
-//             armed or recording (a loop records nothing and, since a call is only
-//             recorded when nothing plays, would swallow every slot press).
+//             recording (a loop records nothing and, since a call is only recorded
+//             when nothing plays, would swallow every slot press).
 //
-// Slot settings, edited in configure mode with a non-empty slot selected. The mode
-// stays on that slot.
+// With a slot selected in manage mode (Tab magenta, as in all of manage mode):
+// FN2+C     : record into it (keeps its settings); FN2+Tab stops (nothing typed leaves
+//             it empty, settings kept)
+// FN2+X     : remove the macro, events and settings, and unselect it
+//
+// Slot settings, also editable on an empty slot before recording it. An empty slot's
+// settings live in RAM only: FN2+Shift doesn't store them, it shows as unsaved and
+// FN2+X clears it. The mode stays on that slot.
 // FN2+Enter : cycle repeat mode: off (play once) -> hold (loop while held)
 //             -> toggle (loop until pressed again)
 // Stopping a loop (slot press, hold release, FN2+Enter) lets a pass shorter than
 // MACRO_FINISH_MS finish, so no half-typed text; a longer one stops at once.
-// + / -     : (German layout: the keys right of Ü and of '.') no-delay slots only: step
-//             the gap between events through MACRO_GAP_LEVELS (default 2 ms; games often
-//             need ~20 ms+ to see every key), shown as a bar on the number row
+// + / -     : (German layout: the keys right of Ü and of '.') step the gap between events
+//             through MACRO_GAP_LEVELS (default 2 ms; games often need ~20 ms+ to see
+//             every key), shown as a bar on the number row. Below the first level is
+//             real-delay playback (the recorded pauses, always recorded), shown as keys
+//             1,2,5,6,9,0. The row turns yellow when one pass takes MACRO_FINISH_MS or
+//             longer (a stopped loop then ends at once instead of finishing its pass).
 // FN2+Caps  : chord triggers on/off (Caps red = off; on again after a restart). Off,
 //             chord keys aren't held back, so games get them without the chord delay
 // FN2+Bksp  : capture an alternative trigger. It opens showing the current one; type a
@@ -167,7 +176,8 @@ static uint8_t  hold_mods        = 0;
 //             key with optional modifiers (exact sides: LCtrl != RCtrl), or a chord of
 //             2-4 keys pressed together (QMK combos, see COMBO_TERM). Triggers work idle
 //             and while recording, match keycodes (not positions) and swallow the key;
-//             on a clash RAM slots win over EEPROM ones, then the lower slot.
+//             on a clash RAM slots win over EEPROM ones, then the lower slot. Triggers of
+//             empty slots are inactive.
 //
 // Each bank is one event pool shared by its slots, so a slot is as long as it needs to
 // be. A slot's events are contiguous: freeing a slot compacts the pool, and new content
@@ -247,15 +257,15 @@ static const macro_bank_t macro_banks[2] = {
     {&ee_img.hdr, ee_img.ev, MACRO_EE_EVENTS},
 };
 
-// ST_CFG: configure mode, nothing selected | ST_CFG_SEL: cfg_slot selected |
+// ST_CFG: manage mode, nothing selected | ST_CFG_SEL: cfg_slot selected |
 // ST_CFG_CAPTURE: typing cfg_slot's alternative trigger
-typedef enum { ST_IDLE, ST_ARMED, ST_RECORDING, ST_CFG, ST_CFG_SEL, ST_CFG_CAPTURE } macro_state_t;
+typedef enum { ST_IDLE, ST_RECORDING, ST_CFG, ST_CFG_SEL, ST_CFG_CAPTURE } macro_state_t;
 
 static macro_state_t  macro_state     = ST_IDLE;
-static bool           armed_realdelay = false;
 static uint8_t        active_slot     = 0;               // slot currently being recorded into
-static uint8_t        cfg_slot        = 0;               // configure mode: selected slot
-static uint32_t       drec_tap_timer  = 0;               // double/triple-tap detection
+static uint8_t        cfg_slot        = 0;               // manage mode: selected slot
+static bool           rec_key_down    = false;           // FN2+C that started recording still down
+static keypos_t       rec_key_pos;
 static uint32_t       last_event_time = 0;               // for inter-event delta
 static macro_event_t *last_ev         = NULL;            // event awaiting its delay
 
@@ -307,6 +317,12 @@ static void set_slot_realdelay(uint8_t s, bool on) {
 
 static inline macro_cfg_t *slot_cfg(uint8_t s) { return &slot_bank(s)->hdr->cfg[slot_local(s)]; }
 
+// An empty slot with settings (RAM only, see ee_save) shows as unsaved.
+static bool slot_has_settings(uint8_t s) {
+    static const macro_cfg_t none = {0};
+    return slot_realdelay(s) || memcmp(slot_cfg(s), &none, sizeof(macro_cfg_t));
+}
+
 // The fixed wait of a no-delay step (and of a call before its callee runs).
 static inline uint16_t slot_gap(uint8_t s) {
     uint8_t lv = CFG_GAP(slot_cfg(s));
@@ -327,13 +343,14 @@ combo_t key_combos[MACRO_TOTAL_SLOTS] = {
 _Static_assert(MACRO_TOTAL_SLOTS == 20, "update key_combos[]");
 
 // A chord equal to an earlier slot's (RAM before EEPROM) is left out, so that one wins.
+// Empty slots get none, so their chord doesn't shadow a later slot's.
 static void rebuild_chords(void) {
     for (uint8_t s = 0; s < MACRO_TOTAL_SLOTS; s++) {
         const macro_cfg_t *c = slot_cfg(s);
-        bool on = CFG_TRIG(c) == TRIG_CHORD;
+        bool on = CFG_TRIG(c) == TRIG_CHORD && slot_len(s) > 0;
         for (uint8_t t = 0; on && t < s; t++) {
             const macro_cfg_t *o = slot_cfg(t);
-            if (CFG_TRIG(o) == TRIG_CHORD && !memcmp(o->keys, c->keys, TRIG_MAX_KEYS)) on = false;
+            if (CFG_TRIG(o) == TRIG_CHORD && slot_len(t) > 0 && !memcmp(o->keys, c->keys, TRIG_MAX_KEYS)) on = false;
         }
         for (uint8_t i = 0; i < TRIG_MAX_KEYS; i++) chord_keys[s][i] = on ? c->keys[i] : COMBO_END;
         chord_keys[s][TRIG_MAX_KEYS] = COMBO_END;
@@ -360,15 +377,25 @@ static void slot_clear(uint8_t s) {
 
 // In chunks: eeprom_update_block() puts a copy of the whole range on the (2 KB) stack.
 // Unchanged chunks are skipped there, so only what moved gets written. Only FN2+Shift
-// in configure mode calls this; every other change stays in the RAM working copy.
+// in manage mode calls this; every other change stays in the RAM working copy.
+// Settings of empty slots are left out (stored as zero), they stay RAM only.
 #define MACRO_EE_CHUNK 32
-static void ee_save(void) {
-    const uint8_t *img = (const uint8_t *)&ee_img;
-    uint32_t       n   = sizeof(macro_hdr_t) + ee_img.hdr.used * sizeof(macro_event_t);
+static void ee_save_range(const void *src, uint32_t at, uint32_t n) {
     for (uint32_t o = 0; o < n; o += MACRO_EE_CHUNK) {
-        eeconfig_update_user_datablock(img + o, o, MIN(n - o, (uint32_t)MACRO_EE_CHUNK));
+        eeconfig_update_user_datablock((const uint8_t *)src + o, at + o, MIN(n - o, (uint32_t)MACRO_EE_CHUNK));
     }
-    ee_saved_hdr = ee_img.hdr;
+}
+
+static void ee_save(void) {
+    macro_hdr_t h = ee_img.hdr;
+    for (uint8_t l = 0; l < MACRO_SLOT_COUNT; l++) {
+        if (h.len[l]) continue;
+        memset(&h.cfg[l], 0, sizeof(macro_cfg_t));
+        h.realdelay &= ~((uint16_t)1 << l);
+    }
+    ee_save_range(&h, 0, sizeof(h));
+    ee_save_range(ee_img.ev, sizeof(h), (uint32_t)h.used * sizeof(macro_event_t));
+    ee_saved_hdr = h;
 }
 
 static void ee_load(void) {
@@ -383,7 +410,8 @@ static void ee_load(void) {
     rebuild_chords();
 }
 
-// Copy src's events to the tail of dst's bank (an empty src clears dst). False = no
+// Copy src's events and settings to the tail of dst's bank (an empty src empties dst,
+// keeping only src's settings). False = no
 // room; dst is left untouched then.
 static bool copy_slot(uint8_t src, uint8_t dst) {
     if (src == dst) return true;
@@ -480,12 +508,10 @@ static void stop_recording(void) {
         e->flags         = 0;
         hd->len[l]++;
     }
-    if (hd->len[l] == 0) {                         // nothing typed -> slot erased
-        hd->off[l] = 0;
-        memset(&hd->cfg[l], 0, sizeof(macro_cfg_t));
-        rebuild_chords();
-    }
-    macro_state = ST_IDLE;
+    if (hd->len[l] == 0) hd->off[l] = 0;           // nothing typed -> empty, settings kept
+    rebuild_chords();                              // its chord is live again (if not empty)
+    cfg_slot    = s;                               // back to manage mode on that slot
+    macro_state = ST_CFG_SEL;
 }
 
 // The recorded slot sits at the pool tail, so an event is one more entry there. A full
@@ -515,10 +541,11 @@ static void record_event(uint16_t keycode, bool pressed) {
     e->keycode = keycode;
 }
 
+// Keeps the slot's settings, real-delay mode included: pauses are always recorded.
 static void start_recording(uint8_t slot) {
     slot_clear(slot);
     slot_bank(slot)->hdr->off[slot_local(slot)] = slot_bank(slot)->hdr->used;
-    set_slot_realdelay(slot, armed_realdelay);
+    rebuild_chords();
     active_slot     = slot;
     last_ev         = NULL;
     last_event_time = timer_read32();
@@ -809,9 +836,9 @@ static void cap_apply(void) {
     macro_state = ST_CFG_SEL;
 }
 
-// Settings are editable on non-empty slots.
+// Settings are editable on any selected slot, empty ones too (RAM only there).
 static inline bool cfg_editable(void) {
-    return macro_state == ST_CFG_SEL && slot_len(cfg_slot) > 0;
+    return macro_state == ST_CFG_SEL;
 }
 
 // Chord keys are held back until the chord is ruled out (up to COMBO_TERM). A release
@@ -978,32 +1005,22 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
             // process_record_user, so leaving it on would flood a fresh recording.
             repeat_loop_active = false;
             if (macro_state == ST_RECORDING) {
-                stop_recording();
-                if (slot_len(active_slot) > 0) {   // saved -> configure it right away
-                    cfg_slot    = active_slot;
-                    macro_state = ST_CFG_SEL;
-                }
-            } else if (macro_state == ST_ARMED) {
-                if (timer_elapsed32(drec_tap_timer) >= DREC_TAP_TERM) {
-                    macro_state = ST_IDLE;         // settled press while armed -> abort
-                } else if (!armed_realdelay) {
-                    armed_realdelay = true;        // quick double tap -> measure real delays
-                } else {
-                    macro_state = ST_CFG;          // quick triple tap -> configure mode
-                }
-            } else if (macro_state == ST_CFG || macro_state == ST_CFG_SEL || macro_state == ST_CFG_CAPTURE) {
-                macro_state = ST_IDLE;             // leave configure mode
+                stop_recording();                  // back to manage mode on that slot
+            } else if (macro_state == ST_IDLE) {
+                macro_state = ST_CFG;              // enter manage mode
             } else {
-                armed_realdelay = false;           // single tap -> arm (no delay)
-                macro_state     = ST_ARMED;
+                macro_state = ST_IDLE;             // leave manage mode
             }
-            drec_tap_timer = timer_read32();
         }
         return false;
     }
 
     // Releases that belong to an earlier key trigger or remap, in any state.
     if (!pressed && record->event.type == KEY_EVENT) {
+        if (rec_key_down && KEYEQ(record->event.key, rec_key_pos)) {
+            rec_key_down = false;                  // FN2+C's release: not part of the macro
+            return false;
+        }
         if (trig_down && KEYEQ(record->event.key, trig_pos)) {
             trig_down = false;
             macro_trigger_release(trig_slot);
@@ -1037,23 +1054,50 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
         return !cap_release(record->event.key);    // pass releases of keys pressed before
     }
 
-    // Configure: + / - step the selected no-delay slot's gap. Matched by the key's base
-    // layer keycode, so they also work with FN2 held (+ is a mouse button there).
+    // Manage mode, slot selected: + / - step its gap, below the first level into
+    // real-delay mode. Matched by the key's base layer keycode, so they also work with
+    // FN2 held (+ is a mouse button there).
     if (macro_state == ST_CFG_SEL && record->event.type == KEY_EVENT) {
         uint16_t base_kc = keymap_key_to_keycode(get_highest_layer(default_layer_state), record->event.key);
         if (base_kc == KC_RBRC || base_kc == KC_SLSH) {        // German + / -
-            if (pressed && cfg_editable() && !slot_realdelay(cfg_slot)) {
+            if (pressed) {
                 macro_cfg_t *c  = slot_cfg(cfg_slot);
                 uint8_t      lv = CFG_GAP(c);
-                if (base_kc == KC_RBRC && lv < 9) lv++;
-                if (base_kc == KC_SLSH && lv > 0) lv--;
+                if (slot_realdelay(cfg_slot)) {
+                    if (base_kc == KC_RBRC) { set_slot_realdelay(cfg_slot, false); lv = 0; }
+                } else if (base_kc == KC_RBRC) {
+                    if (lv < 9) lv++;
+                } else if (lv > 0) {
+                    lv--;
+                } else {
+                    set_slot_realdelay(cfg_slot, true);
+                }
                 c->mode = (c->mode & 0x0F) | (lv << 4);
+            }
+            return false;
+        }
+        // FN2+C: record into the slot | FN2+X: remove the macro (events and settings).
+        // Matched by the base layer keycode (QWERTZ X and C sit where QWERTY's do).
+        if (IS_LAYER_ON(FN2) && (base_kc == KC_C || base_kc == KC_X)) {
+            if (pressed) {
+                if (base_kc == KC_C) {
+                    stop_hold_loop();
+                    rec_key_down = true;           // swallow its release while recording
+                    rec_key_pos  = record->event.key;
+                    start_recording(cfg_slot);
+                } else {
+                    slot_clear(cfg_slot);
+                    set_slot_realdelay(cfg_slot, false);
+                    memset(slot_cfg(cfg_slot), 0, sizeof(macro_cfg_t));
+                    rebuild_chords();
+                    macro_state = ST_CFG;          // removed -> nothing selected
+                }
             }
             return false;
         }
     }
 
-    // Configure: FN2+Shift saves the EEPROM bank to flash. Matched by the base layer
+    // Manage mode: FN2+Shift saves the EEPROM bank to flash. Matched by the base layer
     // keycode, since right Shift is a mouse button on FN2.
     if ((macro_state == ST_CFG || macro_state == ST_CFG_SEL) && record->event.type == KEY_EVENT &&
         IS_LAYER_ON(FN2)) {
@@ -1066,10 +1110,7 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
 
     if (slot >= 0) {
         if (pressed) {
-            if (macro_state == ST_ARMED) {
-                stop_hold_loop();
-                start_recording((uint8_t)slot);
-            } else if (macro_state == ST_CFG) {
+            if (macro_state == ST_CFG) {
                 cfg_slot    = (uint8_t)slot;
                 macro_state = ST_CFG_SEL;
             } else if (macro_state == ST_CFG_SEL) {
@@ -1354,9 +1395,7 @@ static const uint8_t macro_bar_bottom[10] = {45, 46, 47, 48, 49, 50, 51, 52, 53,
 #define MACRO_C_ACTIVE   0x00, 0xFF, 0x00   // green   — executing slot / active loop toggle
 #define MACRO_C_PARENT   0xFF, 0x88, 0x00   // orange  — caller still on the play stack
 #define MACRO_C_RECORD   0xFF, 0x00, 0x00   // red     — slot being recorded into
-#define MACRO_C_ARMED_RD 0xFF, 0x00, 0xFF   // magenta — armed, real-delay mode
-#define MACRO_C_ARMED_ND 0xFF, 0x88, 0x00   // orange  — armed, no-delay mode
-#define MACRO_C_CFG      0x00, 0x00, 0xFF   // blue    — configure mode (Tab)
+#define MACRO_C_CFG      0xFF, 0x00, 0xFF   // magenta — manage mode (Tab)
 #define MACRO_C_CFG_SEL  0xFF, 0xFF, 0xFF   // white   — selected slot (copy source)
 #define MACRO_C_EMPTY    0x00, 0x00, 0xFF   // blue    — empty slot
 #define MACRO_C_UNSAVED  0xFF, 0xCC, 0x00   // yellow  — RAM slot / EEPROM slot not saved as is
@@ -1369,7 +1408,8 @@ static const uint8_t macro_bar_bottom[10] = {45, 46, 47, 48, 49, 50, 51, 52, 53,
 #define MACRO_C_INVALID  0xFF, 0x00, 0x00   // red     — captured keys that can't be a trigger
 #define MACRO_C_PROGRESS 0xFF, 0xFF, 0xFF   // white   — playback progress
 #define MACRO_C_RAM_CAP  0x00, 0xFF, 0xFF   // cyan    — RAM pool fill
-#define MACRO_C_GAP      0xFF, 0xFF, 0xFF   // white   — selected slot's no-delay gap level
+#define MACRO_C_GAP      0xFF, 0xFF, 0xFF   // white   — selected slot's gap level / real-delay mode
+#define MACRO_C_GAP_LONG 0xFF, 0xFF, 0x00   // yellow  — same, one pass >= MACRO_FINISH_MS
 #define MACRO_C_EE_CAP   0xFF, 0x00, 0xFF   // magenta — EEPROM pool fill
 
 // Paint one LED, but only if it falls in the current render window. NO_LED = skip.
@@ -1395,9 +1435,9 @@ static bool ee_slot_dirty(uint8_t l) {
     const macro_hdr_t *h = &ee_img.hdr, *sh = &ee_saved_hdr;
     uint16_t           len = h->len[l];
     if (len != sh->len[l]) return true;
-    if (len == 0) return false;
     if (((h->realdelay ^ sh->realdelay) >> l) & 1) return true;
-    if (memcmp(&h->cfg[l], &sh->cfg[l], sizeof(macro_cfg_t))) return true;
+    if (memcmp(&h->cfg[l], &sh->cfg[l], sizeof(macro_cfg_t))) return true;  // empty: saved as 0
+    if (len == 0) return false;
     const uint8_t *cur = (const uint8_t *)&ee_img.ev[h->off[l]];
     uint32_t       src = sizeof(macro_hdr_t) + (uint32_t)sh->off[l] * sizeof(macro_event_t);
     uint32_t       n   = (uint32_t)len * sizeof(macro_event_t);
@@ -1439,10 +1479,8 @@ bool rgb_matrix_indicators_advanced_user(uint8_t led_min, uint8_t led_max) {
         }
     }
 
-    // Slot selection (armed / configure): slot save state, plus both pools' capacity bars.
-    bool armed = macro_state == ST_ARMED;
-    bool cfg   = macro_state == ST_CFG || macro_state == ST_CFG_SEL;
-    if (armed || cfg) {
+    // Manage mode: slot save state, plus both pools' capacity bars.
+    if (macro_state == ST_CFG || macro_state == ST_CFG_SEL) {
         static uint16_t ee_dirty = 0;      // per EEPROM slot, refreshed once per frame
         if (led_min == 0) {
             ee_dirty = 0;
@@ -1450,18 +1488,17 @@ bool rgb_matrix_indicators_advanced_user(uint8_t led_min, uint8_t led_max) {
                 if (ee_slot_dirty(l)) ee_dirty |= (uint16_t)1 << l;
             }
         }
-        if (armed && armed_realdelay) macro_led(led_min, led_max, MACRO_TAB_LED, MACRO_C_ARMED_RD);
-        else if (armed)               macro_led(led_min, led_max, MACRO_TAB_LED, MACRO_C_ARMED_ND);
-        else                          macro_led(led_min, led_max, MACRO_TAB_LED, MACRO_C_CFG);
+        macro_led(led_min, led_max, MACRO_TAB_LED, MACRO_C_CFG);
         for (uint8_t s = 0; s < MACRO_TOTAL_SLOTS; s++) {
             uint8_t led = macro_slot_led[s];
-            bool dirty = slot_is_ee(s) ? (ee_dirty >> slot_local(s)) & 1 : slot_len(s) > 0;
+            bool dirty = slot_is_ee(s) ? (ee_dirty >> slot_local(s)) & 1
+                                       : slot_len(s) > 0 || slot_has_settings(s);
             if (macro_state == ST_CFG_SEL && s == cfg_slot) macro_led(led_min, led_max, led, MACRO_C_CFG_SEL);
             else if (dirty)                                 macro_led(led_min, led_max, led, MACRO_C_UNSAVED);
             else if (slot_len(s) > 0)                       macro_led(led_min, led_max, led, MACRO_C_SAVED);
             else                                            macro_led(led_min, led_max, led, MACRO_C_EMPTY);
         }
-        if (macro_state != ST_CFG_SEL) {   // with a slot selected the number row shows its gap
+        if (macro_state != ST_CFG_SEL) {   // with a slot selected the number row shows its timing
             macro_bar(led_min, led_max, macro_bar_top, ram_hdr.used, MACRO_RAM_EVENTS, MACRO_C_RAM_CAP);
         }
         macro_bar(led_min, led_max, macro_bar_bottom, ee_img.hdr.used, MACRO_EE_EVENTS, MACRO_C_EE_CAP);
@@ -1477,8 +1514,22 @@ bool rgb_matrix_indicators_advanced_user(uint8_t led_min, uint8_t led_max) {
         else                      macro_led(led_min, led_max, MACRO_ENTER_LED, MACRO_C_OFF);
         if (CFG_TRIG(c) != TRIG_NONE) macro_led(led_min, led_max, MACRO_BSPC_LED, MACRO_C_ON);
         else                          macro_led(led_min, led_max, MACRO_BSPC_LED, MACRO_C_OFF);
-        // Gap level n lights keys 1..n+1; real-delay slots have no gap, the row stays dark.
-        if (!slot_realdelay(cfg_slot)) {
+        // Gap level n lights keys 1..n+1, real-delay mode keys 1,2,5,6,9,0. Yellow when
+        // a pass is too long to finish after a loop stops (see stop_playback_soft).
+        static bool long_pass = false;     // refreshed once per frame
+        if (led_min == 0) {
+            memset(dur_state, 0, sizeof(dur_state));
+            long_pass = slot_duration(cfg_slot) >= MACRO_FINISH_MS;
+        }
+        if (slot_realdelay(cfg_slot)) {
+            for (uint8_t i = 0; i < 10; i++) {
+                if (i % 4 >= 2)     macro_led(led_min, led_max, macro_bar_top[i], 0, 0, 0);
+                else if (long_pass) macro_led(led_min, led_max, macro_bar_top[i], MACRO_C_GAP_LONG);
+                else                macro_led(led_min, led_max, macro_bar_top[i], MACRO_C_GAP);
+            }
+        } else if (long_pass) {
+            macro_bar(led_min, led_max, macro_bar_top, CFG_GAP(c) + 1, 10, MACRO_C_GAP_LONG);
+        } else {
             macro_bar(led_min, led_max, macro_bar_top, CFG_GAP(c) + 1, 10, MACRO_C_GAP);
         }
     }
